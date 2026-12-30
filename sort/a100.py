@@ -337,11 +337,16 @@ def _radix(sm, key, B: gl.constexpr):
             @first st.shared.u32 [$2], cnt;
             mov.u32 $0, r;
         }""", "=r,r,r", [digit, addr], gl.int32, is_pure=False, pack=1)
+        if B == 8192:
+            code = gl.inline_asm_elementwise("mad.lo.u32 $0, $1, 8, $2;", "=r,r,r", [addr, rank], gl.int32, is_pure=True, pack=1)
         gl.barrier()
         count = _read(scan)
         _write(scan, _scan(count) - count)
         gl.barrier()
-        _write(tmp + 4 * (_read(addr) + rank), key)
+        if B == 8192:
+            _write(tmp + 4 * (_read((code >> 3) & -4) + (code & 31)), key)
+        else:
+            _write(tmp + 4 * (_read(addr) + rank), key)
         gl.barrier()
         key = _read(tmp + 4 * i)
         gl.barrier()
@@ -471,6 +476,8 @@ def _sparse(sm, Src, Y, m, base, cache, local):
     gl.barrier()
     a = sm + 4 * (rel >> shift)
     rank = _inc(gl.where(i < m, a, sm + 4 * i), (i < m).to(gl.int32))
+    packed = gl.inline_asm_elementwise("bfi.b32 $0, $1, $2, 0, 13;", "=r,r,r",
+                                       [rank, a << 11], gl.int32, is_pure=True, pack=1)
     gl.barrier()
     w = _idx(8192, 4)
     cnt = _read(sm + 4 * w)
@@ -481,9 +488,9 @@ def _sparse(sm, Src, Y, m, base, cache, local):
     else:
         _write(tmp + 4 * w, _scan(cnt) - cnt)
         gl.barrier()
-        lo = _read(a + 32768)
+        lo = _read(((packed >> 11) & -4) + 32768)
         stage = tmp + 32768
-        _write(stage + 4 * gl.where(i < m, lo + rank, i), key)
+        _write(stage + 4 * gl.where(i < m, lo + (packed & 8191), i), key)
         gl.barrier()
         lane = _idx(1024)
         for p in range(0, m, 1024):
@@ -1171,16 +1178,19 @@ def _offsets(C, Work, tiles):
     jw = w - 1 + gl.minimum(nh, ((w - 1) * 3) // 2)
     jh = h - 1 + gl.minimum(nw, (h * 2 + 2) // 3)
     j = gl.where(big, gl.where(flags >= 4, jw, jh), nw + nh + (rank & 2047) - w - h - 1)
-    j = gl.where(sparse != 0, (count & 2047) + _scan(sparse) - 1, j)
+    sp = _scan(sparse) - 1
+    ns = gl.sum(sparse, 0)
+    js = sp + gl.minimum(count & 2047, (sp + 1) * 2)
+    j = gl.where(sparse != 0, js, j + gl.minimum(ns, j // 2))
     gl.store(Runs + b, src, valid)
-    gl.store(Runs + 34816 + j, b | (flags << 16), active)
+    gl.store(Runs + 34816 + j, b | (flags << 16) | (sparse << 19), active)
     gl.store(Runs + 69632 + b, a, valid)
     grouped = (sparse != 0) & ((flags & 1) != 0)
     extra = gl.load(Counts + 2 * b + 2, grouped, 0) + gl.load(Counts + 2 * b + 3, grouped, 0)
     gl.store(Runs + 104448 + b, m + extra, valid)
     gl.store(Runs + 139264 + b, meta, valid)
     gl.store(Flags + 5, count & 2047)
-    gl.store(Flags + 3, (count & 2047) + gl.sum(sparse, 0))
+    gl.store(Flags + 3, (count & 2047) + ns)
 
 @gluon.jit
 def _refine(X, State, Work, off, off2, tiles, Pool):
@@ -1221,11 +1231,16 @@ def _refine(X, State, Work, off, off2, tiles, Pool):
         active = cnt > 0
         slot = 2048 + (cell & -64) + t
         job = gl.atomic_add(Flags + 3 + t * 0, gl.full_like(t, 1), active, sem="relaxed")
-        gl.store(Runs + 34816 + job, slot, active)
+        gl.store(Runs + 34816 + job, slot | 524288, active)
         gl.store(Runs + slot, Pool + a + start, active)
         gl.store(Runs + 69632 + slot, a + start, active)
         gl.store(Runs + 104448 + slot, cnt, active)
         gl.store(Runs + 139264 + slot, slot - 2048, active)
+
+@gluon.jit
+def _ptr(addr):
+    p = gl.inline_asm_elementwise("ld.shared.u64 $0, [$1];", "=l,r", [addr], gl.uint64, is_pure=False, pack=1)
+    return p.to(gl.pointer_type(gl.int32))
 
 @gluon.jit
 def _finish(X, State, Work, Y, off, off2, tiles):
@@ -1237,74 +1252,76 @@ def _finish(X, State, Work, Y, off, off2, tiles):
     Runs = Work + 4132
     pid = gl.program_id(0)
     buf, sm = _arena(164096)
-    nb = gl.load(Flags + 5)
+    nb = gl.load(Flags + 3)
     gl.inline_asm_elementwise("""{
         .reg .u32 t;
         .reg .pred p;
         mov.u32 t, %tid.x;
         setp.eq.u32 p, t, 0;
         @p st.shared.u32 [$1+164000], $2;
+        @p st.shared.u64 [$1+164008], $3;
+        @p st.shared.u64 [$1+164016], $4;
+        @p st.shared.u64 [$1+164024], $5;
+        @p st.shared.u64 [$1+164032], $6;
+        @p st.shared.u64 [$1+164040], $7;
+        @p st.shared.u64 [$1+164048], $8;
         mov.u32 $0, 0;
-    }""", "=r,r,r", [sm, nb], gl.int32, is_pure=False, pack=1)
+    }""", "=r,r,r,l,l,l,l,l,l", [sm, nb, X, Tmp, Flags, Work, Tiles, Y], gl.int32, is_pure=False, pack=1)
     gl.barrier()
     job = pid
     while job < _read(sm + 164000):
         task = gl.load(Runs + 34816 + job)
         b = task & 65535
-        flags = task >> 16
-        retry = _dense(sm, Tiles, tiles, b, Y, Runs, flags)
-        if retry != 0:
-            first = _read(sm + 163968) & 65535
-            for side in range(2):
-                if (retry & (1 << side)) != 0:
-                    j = first + side
-                    q = gl.atomic_add(Flags + 8, 1, sem="relaxed")
-                    gl.store(Work + 180288 + q, j)
-                    if q < 8:
-                        h = Work + 182336 + q * 131328
-                        gl.inline_asm_elementwise("""{
-                            .reg .u32 i;
-                            .reg .u64 p;
-                            .reg .pred more;
-                            mov.u32 i, %tid.x;
-                            mad.wide.u32 p, i, 16, $1;
-                        AGAIN:
-                            st.global.v4.u32 [p], {0,0,0,0};
-                            add.u64 p, p, 16384;
-                            add.u32 i, i, 1024;
-                            setp.lt.u32 more, i, 32768;
-                            @more bra AGAIN;
-                            setp.lt.u32 more, i, 32832;
-                            @more st.global.v4.u32 [p], {0,0,0,0};
-                            mov.u32 $0, 0;
-                        }""", "=r,l", [h], gl.int32, is_pure=False, pack=1)
-        gl.barrier()
-        job = gl.num_programs(0) + gl.atomic_add(Flags + 2, 1, sem="relaxed")
-    first = _read(sm + 164000)
-    end = gl.load(Flags + 3)
-    job = first + gl.atomic_add(Flags + 6, 1, sem="relaxed")
-    cache = sm + 81920
-    while job < end:
-        task = gl.load(Runs + 34816 + job)
-        b = task & 65535
-        if b < 2048:
-            _gather(cache, X, Tiles, tiles, b, 1 + ((task >> 16) & 1))
-        gl.inline_asm_elementwise("cp.async.wait_group 0; mov.u32 $0, 0;", "=r", [], gl.int32, is_pure=False, pack=1)
-        gl.barrier()
-        src = gl.load(Runs + b)
-        a = gl.load(Runs + 69632 + b)
-        m = gl.load(Runs + 104448 + b)
-        base = ((gl.load(Runs + 139264 + b) & 32767) - 16384) << 17
-        if (m > 4096) & (b >= 2048):
-            _repair(sm, X, Tiles, tiles, b, False, Tmp + src, Y + a, m, base)
-        elif m <= 32:
-            i = _idx(1024)
-            x = _keys(Tmp + src, cache, b < 2048, i, m)
-            gl.store(Y + a + i, _flip(_warp_order(x, False)), i < m)
+        if task < 524288:
+            flags = task >> 16
+            retry = _dense(sm, _ptr(sm + 164040), tiles, b, _ptr(sm + 164048), Runs, flags)
+            if retry != 0:
+                first = _read(sm + 163968) & 65535
+                for side in range(2):
+                    if (retry & (1 << side)) != 0:
+                        j = first + side
+                        q = gl.atomic_add(_ptr(sm + 164024) + 8, 1, sem="relaxed")
+                        gl.store(_ptr(sm + 164032) + 180288 + q, j)
+                        if q < 8:
+                            h = _ptr(sm + 164032) + 182336 + q * 131328
+                            gl.inline_asm_elementwise("""{
+                                .reg .u32 i;
+                                .reg .u64 p;
+                                .reg .pred more;
+                                mov.u32 i, %tid.x;
+                                mad.wide.u32 p, i, 16, $1;
+                            AGAIN:
+                                st.global.v4.u32 [p], {0,0,0,0};
+                                add.u64 p, p, 16384;
+                                add.u32 i, i, 1024;
+                                setp.lt.u32 more, i, 32768;
+                                @more bra AGAIN;
+                                setp.lt.u32 more, i, 32832;
+                                @more st.global.v4.u32 [p], {0,0,0,0};
+                                mov.u32 $0, 0;
+                            }""", "=r,l", [h], gl.int32, is_pure=False, pack=1)
         else:
-            _sparse(sm, Tmp + src, Y + a, m, base, cache, b < 2048)
+            cache = sm + 81920
+            if b < 2048:
+                _gather(cache, _ptr(sm + 164008), _ptr(sm + 164040), tiles, b, 1 + ((task >> 16) & 1))
+            gl.inline_asm_elementwise("cp.async.wait_group 0; mov.u32 $0, 0;", "=r", [], gl.int32, is_pure=False, pack=1)
+            gl.barrier()
+            dst = _ptr(sm + 164048)
+            pool = _ptr(sm + 164016)
+            src = gl.load(Runs + b)
+            a = gl.load(Runs + 69632 + b)
+            m = gl.load(Runs + 104448 + b)
+            base = ((gl.load(Runs + 139264 + b) & 32767) - 16384) << 17
+            if (m > 4096) & (b >= 2048):
+                _repair(sm, _ptr(sm + 164008), _ptr(sm + 164040), tiles, b, False, pool + src, dst + a, m, base)
+            elif m <= 32:
+                i = _idx(1024)
+                x = _keys(pool + src, cache, b < 2048, i, m)
+                gl.store(dst + a + i, _flip(_warp_order(x, False)), i < m)
+            else:
+                _sparse(sm, pool + src, dst + a, m, base, cache, b < 2048)
         gl.barrier()
-        job = first + gl.atomic_add(Flags + 6, 1, sem="relaxed")
+        job = gl.num_programs(0) + gl.atomic_add(_ptr(sm + 164024) + 2, 1, sem="relaxed")
     buf._keep_alive()
 
 
