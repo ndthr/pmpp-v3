@@ -438,18 +438,12 @@ def expect(ok, what):
 
 
 def strip_asm_markers(fn):
-    """Drop LLVM's inline-asm comment lines so the later passes see instructions on adjacent lines."""
     fn, markers = MARKER.subn("", fn)
     expect(markers > 0, "inline asm markers")
     return fn
 
 
 def carry_words(fn):
-    """Keep the 32 operand words carried across a K step whole.
-
-    Triton splits each such 32-bit word into two 16-bit halves and packs them again before the mma. A pair of
-    halves that is only ever split and packed together becomes one %rw register.
-    """
     moves = collections.Counter(m.groups()[1:] for m in HALVES.finditer(fn))
     uses = collections.Counter(re.findall(r"%rs\d+", fn))
     words = {pair: f"%rw{i}" for i, pair in enumerate(p for p in moves if uses[p[0]] == uses[p[1]] == moves[p])}
@@ -461,11 +455,6 @@ def carry_words(fn):
 
 
 def drop_copy_barriers(fn):
-    """Remove the 11 CTA barriers that only follow cp.async copies.
-
-    A barrier stays when its section stores to shared memory or waits for a copy group, or when it separates
-    shared-memory reads from the next section's writes.
-    """
     sections = fn.split(BARRIER)
     kept = [sections[0]]
     for before, after in zip(sections, sections[1:]):
@@ -488,22 +477,11 @@ def spread_refill(refill):
 
 
 def spread_copies(fn):
-    """Interleave each ring refill with the 32 mma.sync of the quarter that follows it.
-
-    Triton issues the refill's cp.async copies in one burst before the quarter; here they go out in three groups
-    after COPIES_BEFORE_MMA of the mma instructions. The copies and the mma share no register.
-    """
     expect([len(COPY.findall(refill[2])) for refill in REFILL.finditer(fn)] == [12, 11, 11, 11], "refill sections")
     return REFILL.sub(spread_refill, fn)
 
 
 def warp_private_epilogues(fn, shapes):
-    """Turn the CTA barriers of the store epilogues into warp barriers.
-
-    Each warp stages and stores its own part of the tile, so nothing in an epilogue crosses warps. An epilogue
-    is the code after the last mma.sync of a block that stores to global memory; `shapes` lists the expected
-    EPILOGUE_OPS counts of every epilogue.
-    """
     blocks = EDGE.split(fn)
     found = []
     for i, block in enumerate(blocks):
@@ -516,7 +494,6 @@ def warp_private_epilogues(fn, shapes):
 
 
 def spin(name, cycles, setup=""):
-    """PTX block that waits until %clock64 has advanced by `cycles` (a literal or a register set in `setup`)."""
     return (f"\t{{\n\t.reg .b64 \t%{name}<3>;\n\t.reg .pred \t%{name}p;\n{setup}"
             f"\tmov.u64 \t%{name}0, %clock64;\n$L__{name}:\n\tmov.u64 \t%{name}1, %clock64;\n"
             f"\tsub.s64 \t%{name}1, %{name}1, %{name}0;\n\tsetp.lt.s64 \t%{name}p, %{name}1, {cycles};\n"
@@ -524,13 +501,6 @@ def spin(name, cycles, setup=""):
 
 
 def pace_cold_start(fn):
-    """Two waits in the prologue, which copies ring slot 0, commits, copies slot 1 and commits.
-
-    Row tiles 14-26 (ctaid % 54 >= FIRST_LATE_SLOT, 52 of 108 CTAs) wait STAGGER_CYCLES before their first copy;
-    the other CTAs wait 0 cycles there. Without it all 108 CTAs reach every tile seam together and their tile
-    stores collide with the next tile's loads. Every CTA then waits SPIN_CYCLES between the copies of slot 0
-    and slot 1, so slot 0 is served first.
-    """
     expect(fn.count(COMMIT) >= 2, "prologue commits")
     first, second, rest = fn.split(COMMIT, 2)
     expect(first.count("cp.async.cg") == second.count("cp.async.cg") == 12 and "wait_group" not in first + second,
@@ -555,14 +525,11 @@ def patch_function(match):
 
 
 def patch_ptx(ptx):
-    """Patch ranked_kernel (the entry) and its out-of-line cold_tail function with their PASSES."""
     expect([m[1] for m in FUNCTION.finditer(ptx)] == list(PASSES), "functions")
     return FUNCTION.sub(patch_function, ptx)
 
 
 def patch_stages(*hooked):
-    """Triton stage hook: called with the compile stages to wrap the PTX stage, and without arguments for the
-    cache key, which is this file's hash."""
     if hooked:
         stages = hooked[1]
         emit = stages["ptx"]
