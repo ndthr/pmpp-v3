@@ -1,11 +1,16 @@
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 
 
-@triton.jit
-def _gray(x, y, cut):
-    pid = tl.program_id(0)
-    tl.inline_asm_elementwise(
+@gluon.jit
+def _gray(x, y):
+    pid = gl.inline_asm_elementwise("mov.u32 $0, %ctaid.x;", "=r", [], gl.int32, True, 1)
+    cut = gl.num_programs(0) * gl.num_ctas() - 3840
+    r = pid % 160
+    pid = gl.where(pid - r + 160 <= cut, pid - r + 5 * (r % 32) + r // 32, pid)
+    gl.inline_asm_elementwise(
         """{
         .shared .align 128 .b8 tile[24576];
         .shared .align 8 .b64 ready;
@@ -53,14 +58,27 @@ def _gray(x, y, cut):
         mov.u32 $0, 0;
         }""",
         constraints="=r,l,l,r,r", args=[x + pid * 6144, y + pid * 2048, pid, cut],
-        dtype=tl.int32, is_pure=False, pack=1,
+        dtype=gl.int32, is_pure=False, pack=1,
     )
+
+@triton.jit
+def _plain(x, y, n, w, sh, sw, sc, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    m = i < n
+    p = x + (i // w) * sh + (i % w) * sw
+    r = tl.load(p, mask=m)
+    g = tl.load(p + sc, mask=m)
+    b = tl.load(p + 2 * sc, mask=m)
+    tl.store(y + i, 0.2989 * r + 0.5870 * g + 0.1140 * b, mask=m)
 
 
 def custom_kernel(data):
     x, y = data
     blocks, rem = divmod(y.numel(), 2048)
     if rem or not (x.is_contiguous() and y.is_contiguous()) or (x.data_ptr() | y.data_ptr()) & 15:
-        return y.copy_((x * x.new_tensor([0.2989, 0.5870, 0.1140])).sum(-1))
-    _gray[(blocks,)](x, y, blocks - 3840, num_warps=16, maxnreg=32)
+        w = y.shape[-1]
+        _plain[(triton.cdiv(y.numel(), 1024),)](x, y, y.numel(), w, x.stride(-3), x.stride(-2), x.stride(-1), B=1024)
+        return y
+    ctas = 1 if blocks % 16 else 16
+    _gray[(blocks // ctas,)](x, y, num_warps=16, maxnreg=32, num_ctas=ctas)
     return y
