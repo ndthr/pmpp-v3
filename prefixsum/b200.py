@@ -5,7 +5,7 @@ from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
 
 @gluon.constexpr_function
-def _ptx(mask):
+def _ptx(mask, pdl, static):
     def wait(label, offset, phase="phase", addr="slot"):
         return f"""
     {label}:
@@ -13,8 +13,12 @@ def _ptx(mask):
         @!ok bra {label};"""
 
     def free(label, depth, offset):
+        initial = f"""@!p bra reuse_output;
+        {wait("readers", 32)}
+        bra vacant_free;
+    reuse_output:""" if static and offset == 56 else f"@p bra {label}_free;"
         return f"""
-        setp.lt.u32 p,iter,{depth}; @p bra {label}_free;
+        setp.lt.u32 p,iter,{depth}; {initial}
         sub.u32 i,iter,{depth}; and.b32 j,i,7; mad.lo.u32 ptr,j,1088,meta;
         shr.u32 i,i,3; and.b32 i,i,1;
         {wait(label, offset, "i", "ptr")}
@@ -25,6 +29,23 @@ def _ptx(mask):
         mad.lo.u32 slot,s,1088,meta;"""
     inp = "and.b32 s,iter,3; mad.lo.u32 buf,s,36864,sm;"
     out = "and.b32 s,iter,1; mad.lo.u32 buf,s,36864,sm; add.u32 buf,buf,147456;"
+
+    sync = "griddepcontrol.wait;" if pdl else ""
+    first = ""
+    offset = ""
+    prefetch = "setp.ge.u32 p,iter,6; setp.lt.and.u32 p,i,nt,p;"
+    if static:
+        inp += " setp.lt.u32 p,iter,2; @p add.u32 buf,buf,147456;"
+        first = f"""
+        setp.ge.u32 p,iter,6; @p bra reuse;
+        mov.u32 i,%nctaid.x; mov.u32 tile,%ctaid.x;
+        mad.lo.u32 tile,iter,i,tile;
+        {"@done " + sync if pdl else ""}
+        bra issue;
+    reuse:
+        {"setp.eq.u32 p,iter,6; @p " + sync if pdl else ""}"""
+        offset = "mov.u32 i,%nctaid.x; @!done mad.lo.u32 tile,i,6,tile;"
+        prefetch = "setp.lt.u32 p,i,nt;"
 
     def vec(i):
         return "{" + ",".join(f"v{j}" for j in range(i, i + 4)) + "}"
@@ -77,11 +98,15 @@ def _ptx(mask):
         @group{q} add.u32 j,gbias,i;
         mad.wide.u32 a{q},j,32,flags;
         mov.u64 w{q},8; @p ld.relaxed.gpu.global.u64 w{q},[a{q}];"""
+        limit = f"""@!p bra got{q};
+        mov.u64 now,%clock64; sub.u64 now,now,start;
+        setp.lt.u64 p,now,1000000; @!p mov.u32 bad,16;""" if static else ""
         poll += f"""
     poll{q}:
         mov.b64 {{lo,hi}},w{q}; and.b32 i,lo,15;
-        setp.ne.u32 p,i,8;
+        setp.ne.u32 p,i,8; {limit}
         @p ld.relaxed.gpu.global.u64 w{q},[a{q}]; @p bra poll{q};
+    got{q}:
         or.b32 bad,bad,lo;
         @group{q} shr.s64 w{q},w{q},20;
         @group{q} cvt.rn.f64.s64 val,w{q};
@@ -92,6 +117,28 @@ def _ptx(mask):
         if q in (1, 3, 4):
             batch += fetch + poll
             fetch, poll = "", ""
+
+    retry = """
+        @!ok bra combine;
+        setp.ne.u32 p,ng,0; mov.u32 ng,0; @p bra lookup;
+        mov.b64 gap,0; mov.u32 i,pos;
+    check:
+        mad.wide.u32 addr,i,32,flags;
+        ld.relaxed.gpu.global.u64 word,[addr];
+        mov.b64 {lo,hi},word;
+        shfl.sync.idx.b32 lo,lo,0,31,0xffffffff;
+        setp.ne.u32 p,lo,8; @p bra missing;
+        @lead cvt.f64.f32 val,hi; @lead add.rn.f64 gap,gap,val;
+        bra include;
+    missing:
+        mad.wide.u32 src,i,36864,$1; mad.wide.u32 src,lane,4,src;
+        mov.u32 j,288;
+    recompute:
+        ld.global.f32 f,[src]; cvt.f64.f32 val,f; add.rn.f64 gap,gap,val;
+        add.u64 src,src,128; sub.u32 j,j,1; setp.ne.u32 p,j,0; @p bra recompute;
+    include:
+        add.u32 i,i,1; setp.lt.u32 p,i,tile; @p bra check;
+    combine:""" if static else "@ok mov.u32 ng,0; @ok bra lookup;"
 
     fold = "".join(f"""
         mov.b64 {{lo,hi}},gap;
@@ -118,6 +165,7 @@ def _ptx(mask):
         .reg .u32 pos,head,mid,ng,gbias,count,index,bad;
         .reg .b32 lo,hi;
         .reg .u64 flags,addr,src,policy,keep,hint,word,a<5>,w<5>;
+        .reg .u64 start,now;
         .reg .f32 f,v<36>,base,total;
         .reg .f64 prefix,gap,val;
         mov.u32 tid,%tid.x; mov.u32 lane,%laneid; shr.u32 warp,tid,5;
@@ -139,6 +187,7 @@ def _ptx(mask):
         setmaxnreg.dec.sync.aligned.u32 40;
         setp.ge.u32 p,warp,23; @p bra end;
         setp.ge.and.u32 p,warp,21,!lead; @p bra end;
+        {"setp.ne.u32 p,warp,21; @p " + sync if static and pdl else sync}
         add.u64 flags,$3,32;
         mov.u32 iter,0; mov.u32 pos,0; mov.b64 prefix,0;
         sub.u32 r,tid,512;
@@ -150,9 +199,12 @@ def _ptx(mask):
     load:
         {entry}
         {inp}
-        {free("empty", 4, 32)}
         setp.ge.u32 done,tile,nt;
+        {first}
+        {free("empty", 4, 32)}
         @!done atom.global.add.u32 tile,[$3],1;
+        {offset}
+    issue:
         st.shared.u32 [slot+40],tile;
         setp.ge.u32 p,tile,nt;
         @p mbarrier.arrive.shared::cta.b64 _,[slot];
@@ -166,7 +218,7 @@ def _ptx(mask):
         @!p mbarrier.arrive.shared::cta.b64 _,[slot];
         @p mbarrier.arrive.expect_tx.shared::cta.b64 _,[slot],size;
         @p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [buf],[src],size,[slot];
-        add.u32 i,tile,190; setp.ge.u32 p,iter,6; setp.lt.and.u32 p,i,nt,p;
+        add.u32 i,tile,190; {prefetch}
         @!p bra next;
         mul.lo.u32 off,i,36864; sub.u32 size,$4,off; min.u32 size,size,36864;
         and.b32 size,size,{mask}; setp.ne.u32 p,size,0;
@@ -224,6 +276,7 @@ def _ptx(mask):
         sub.u32 head,i,pos; shr.u32 j,i,3;
         add.u32 gbias,nt,j; sub.u32 gbias,gbias,head;
         shr.u32 ng,tile,3; sub.u32 ng,ng,j;
+        {"mov.u64 start,%clock64;" if static else ""}
     lookup:
         add.u32 mid,head,ng;
         sub.u32 count,tile,pos; mul.lo.u32 i,ng,7; sub.u32 count,count,i;
@@ -234,7 +287,7 @@ def _ptx(mask):
         setp.lt.u32 p,i,count; @p bra batch;
         and.b32 bad,bad,240; setp.ne.u32 p,bad,0;
         vote.sync.any.pred ok,p,0xffffffff;
-        @ok mov.u32 ng,0; @ok bra lookup;
+        {retry}
         {fold}
         ld.shared.f32 total,[slot+48];
         add.rn.f64 prefix,prefix,gap; cvt.rn.f32.f64 base,prefix;
@@ -246,6 +299,7 @@ def _ptx(mask):
         add.u32 iter,iter,1; bra resolve;
 
     scanners:
+        {sync}
         setmaxnreg.inc.sync.aligned.u32 88;
         shr.u32 iter,tid,8; and.b32 r,tid,255;
     scan:
@@ -310,10 +364,10 @@ def _ptx(mask):
 
 
 @gluon.jit
-def _scan(x, y, state, nbytes, MASK: gl.constexpr):
+def _scan(x, y, state, nbytes, MASK: gl.constexpr, PDL: gl.constexpr, STATIC: gl.constexpr):
     buf = mbarrier.allocate_mbarrier(batch=28737)
     mbarrier.init(buf.index(28736), count=1)
-    gl.inline_asm_elementwise(_ptx(MASK), "=r,l,l,l,r",
+    gl.inline_asm_elementwise(_ptx(MASK, PDL, STATIC), "=r,l,l,l,r",
                               [x.to(gl.uint64), y.to(gl.uint64), state.to(gl.uint64), nbytes],
                               dtype=gl.int32, is_pure=False, pack=1)
 
@@ -327,6 +381,7 @@ def custom_kernel(data):
     state = torch.zeros(4 * (1 + tiles + (tiles + 7) // 8), dtype=torch.int64, device=x.device)
     xp, yp = x.data_ptr(), y.data_ptr()
     mask = 0 if (xp | yp) & 15 else -16 if n % 4 else -1
-    _scan.run(xp, yp, state.data_ptr(), n * 4, mask,
-              grid=(min(148, tiles),), warmup=False, num_warps=32, maxnreg=64)
+    pdl, static = True, True
+    _scan.run(xp, yp, state.data_ptr(), n * 4, mask, pdl, static,
+              grid=(min(148, tiles),), warmup=False, num_warps=32, maxnreg=64, launch_pdl=pdl)
     return y
